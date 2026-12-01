@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import os
@@ -39,7 +40,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self._send_ok()
 
     def log_message(self, format, *args):
-        # የ health check ጥያቄዎችን log እንዳያበዙ ማፈን
         pass
 
 
@@ -59,16 +59,24 @@ def _build_mention(user) -> str:
     return display_name
 
 
+async def _delete_message_by_ids(bot, chat_id: int, message_id: int):
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except TelegramError as exc:
+        logger.debug("መልእክቱን ማጥፋት አልተቻለም (ምናልባት ቀድሞ በበተን ጠፍቶ ሊሆን ይችላል): %s", exc)
+
+
 async def _delete_message_after_delay(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     chat_id = data.get("chat_id")
     message_id = data.get("message_id")
-    if not chat_id or not message_id:
-        return
-    try:
-        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except TelegramError as exc:
-        logger.debug("መልእክቱን በራስ ማጥፋት አልተቻለም: %s", exc)
+    if chat_id and message_id:
+        await _delete_message_by_ids(context.bot, chat_id, message_id)
+
+
+async def _delete_message_fallback_task(bot, chat_id: int, message_id: int, delay: int):
+    await asyncio.sleep(delay)
+    await _delete_message_by_ids(bot, chat_id, message_id)
 
 
 async def greet_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -139,13 +147,23 @@ async def greet_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.warning("የእንኳን ደህና መጣችሁ መልእክት መላክ አልተቻለም: %s", exc)
         return
 
-    if context.job_queue and AUTO_DELETE_SECONDS > 0:
-        context.job_queue.run_once(
-            _delete_message_after_delay,
-            when=AUTO_DELETE_SECONDS,
-            data={"chat_id": sent_msg.chat_id, "message_id": sent_msg.message_id},
-            name=f"del_welcome_{sent_msg.chat_id}_{sent_msg.message_id}",
-        )
+    if AUTO_DELETE_SECONDS > 0:
+        if context.job_queue:
+            context.job_queue.run_once(
+                _delete_message_after_delay,
+                when=AUTO_DELETE_SECONDS,
+                data={"chat_id": sent_msg.chat_id, "message_id": sent_msg.message_id},
+                name=f"del_welcome_{sent_msg.chat_id}_{sent_msg.message_id}",
+            )
+        else:
+            asyncio.create_task(
+                _delete_message_fallback_task(
+                    context.bot,
+                    sent_msg.chat_id,
+                    sent_msg.message_id,
+                    AUTO_DELETE_SECONDS,
+                )
+            )
 
 
 async def handle_dismiss_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
