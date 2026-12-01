@@ -1,67 +1,105 @@
-import asyncio
+import html
 import logging
 import os
-from threading import Thread
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
+from telegram.error import TelegramError
 from telegram.ext import (
-    ApplicationBuilder,
+    Application,
     CallbackQueryHandler,
     ChatMemberHandler,
+    CommandHandler,
     ContextTypes,
-    MessageHandler,
-    filters,
 )
-
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-DELETE_AFTER_SECONDS = 60
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+logger = logging.getLogger(__name__)
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+AUTO_DELETE_SECONDS = int(os.environ.get("WELCOME_AUTO_DELETE_SECONDS", "60"))
+DISMISS_CALLBACK_DATA = "dismiss_welcome"
 
 
-# --- ለ Render Free Web Service የሚያገለግል ትንሽ ሰርቨር ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _send_ok(self):
         self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"Bot is running!")
+        self.wfile.write(b"OK")
+
+    def do_GET(self):
+        self._send_ok()
+
+    def do_HEAD(self):
+        self._send_ok()
+
+    def log_message(self, format, *args):
+        # የ health check ጥያቄዎችን log እንዳያበዙ ማፈን
+        pass
 
 
-def run_dummy_server():
-    port = int(os.environ.get("PORT", 8080))
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    server.serve_forever()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
 
 
-# ----------------------------------------------------
+def _build_mention(user) -> str:
+    if not user:
+        return "ውድ አባል"
+    display_name = html.escape(user.full_name or (f"@{user.username}" if user.username else "ውድ አባል"))
+    if user.id:
+        return f'<a href="tg://user?id={user.id}">{display_name}</a>'
+    return display_name
 
 
-async def safe_delete_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int):
+async def _delete_message_after_delay(context: ContextTypes.DEFAULT_TYPE):
+    data = context.job.data or {}
+    chat_id = data.get("chat_id")
+    message_id = data.get("message_id")
+    if not chat_id or not message_id:
+        return
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception as e:
-        logging.debug(f"መልእክቱ አስቀድሞ ጠፍቷል ወይም ማጥፋት አልተቻለም: {e}")
+    except TelegramError as exc:
+        logger.debug("መልእክቱን በራስ ማጥፋት አልተቻለም: %s", exc)
 
 
-async def delete_after_delay(
-    context: ContextTypes.DEFAULT_TYPE,
-    chat_id: int,
-    message_id: int,
-    delay: int = DELETE_AFTER_SECONDS,
-):
-    await asyncio.sleep(delay)
-    await safe_delete_message(context, chat_id=chat_id, message_id=message_id)
-
-
-async def send_welcome_to_user(chat_id: int, user: User, context: ContextTypes.DEFAULT_TYPE):
-    if user.is_bot:
+async def greet_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    member_update = update.chat_member
+    if not member_update:
         return
 
-    mention = user.mention_html()
+    old_status = member_update.old_chat_member.status
+    new_status = member_update.new_chat_member.status
+    new_user = member_update.new_chat_member.user
+
+    if new_user.is_bot:
+        return
+
+    was_member = old_status in {
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.OWNER,
+        ChatMemberStatus.RESTRICTED,
+    }
+    is_now_member = new_status in {
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.OWNER,
+        ChatMemberStatus.RESTRICTED,
+    }
+
+    if was_member or not is_now_member:
+        return
+
+    mention = _build_mention(new_user)
 
     welcome_text = (
         f"ሰላም {mention}! 🙏❤️\n\n"
@@ -77,111 +115,95 @@ async def send_welcome_to_user(chat_id: int, user: User, context: ContextTypes.D
         "📞 <b>ለበለጠ መረጃ፦</b> 0944443319 ይደውሉ\n\n"
         "እንዲሁም ደግሞ የራሳችሁን ትክክለኛ መረጃ ከዚህ በታች ባለው ሊንክ ይላኩልን ከዚህ በፊት ከሞሉ ደግመው መሙላት አይጠበቅቦትም፦\n"
         "https://majestic-otter-eb8ae7.netlify.app\n\n"
-        "ተባረኩልን! ጥያቄ ካሎት inbox: @yabuti10\n\n" 
+        "ተባረኩልን! ጥያቄ ካሎት inbox: @yabuti10\n\n"
         "✅ @tiktok.com lekukule ብላችሁ የTikTok አካውንታችንን ፈልጉ።"
-
-"✅ Follow አድርጉ።"
-
-"✅ Like እና Comment በማድረግ ተሳተፉ።"
-
-"✅ Share እና Copy Link በማድረግ ለሌሎች አድርሱ።"
+        "✅ Follow አድርጉ።"
+        "✅ Like እና Comment በማድረግ ተሳተፉ።"
+        "✅ Share እና Copy Link በማድረግ ለሌሎች አድርሱ።"
         "📌 <b>ማስታወሻ፦</b> መልእክቱን አንብበው ሲጨርሱ ከታች ያለውን <b>«✅ ተነቧል / አጥፋው»</b> "
         "የሚለውን በተን ይንኩ — ሲነኩት ወዲያውኑ ይጠፋል! (ባይነካም ከ 1 ደቂቃ በኋላ በራሱ ይጠፋል።)"
     )
 
     keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    text="✅ ተነቧል / አጥፋው",
-                    callback_data=f"dismiss_welcome:{user.id}",
-                )
-            ]
-        ]
+        [[InlineKeyboardButton("✅ ተነቧል / አጥፋው", callback_data=DISMISS_CALLBACK_DATA)]]
     )
-
-    sent_msg = await context.bot.send_message(
-        chat_id=chat_id,
-        text=welcome_text,
-        parse_mode="HTML",
-        reply_markup=keyboard,
-        disable_web_page_preview=True,
-    )
-
-    context.application.create_task(
-        delete_after_delay(
-            context,
-            chat_id=sent_msg.chat_id,
-            message_id=sent_msg.message_id,
-        )
-    )
-
-
-async def handle_dismiss_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.data:
-        return
-
-    if not query.data.startswith("dismiss_welcome:"):
-        return
 
     try:
-        target_user_id = int(query.data.split(":", 1)[1])
-    except ValueError:
+        sent_msg = await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=welcome_text,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+    except TelegramError as exc:
+        logger.warning("የእንኳን ደህና መጣችሁ መልእክት መላክ አልተቻለም: %s", exc)
+        return
+
+    if context.job_queue and AUTO_DELETE_SECONDS > 0:
+        context.job_queue.run_once(
+            _delete_message_after_delay,
+            when=AUTO_DELETE_SECONDS,
+            data={"chat_id": sent_msg.chat_id, "message_id": sent_msg.message_id},
+            name=f"del_welcome_{sent_msg.chat_id}_{sent_msg.message_id}",
+        )
+
+
+async def handle_dismiss_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+
+    msg = query.message
+    if not msg:
         await query.answer()
         return
 
-    if query.from_user.id != target_user_id:
-        await query.answer("ይህ በተን ለገባው አዲስ አባል ብቻ ነው።", show_alert=False)
-        return
+    clicker_id = query.from_user.id if query.from_user else None
+    is_admin = False
+    if clicker_id:
+        try:
+            chat_member = await context.bot.get_chat_member(msg.chat_id, clicker_id)
+            is_admin = chat_member.status in {
+                ChatMemberStatus.ADMINISTRATOR,
+                ChatMemberStatus.OWNER,
+            }
+        except TelegramError:
+            is_admin = False
 
-    await query.answer("መልእክቱ እየጠፋ ነው...")
-    if query.message:
-        await safe_delete_message(
-            context,
-            chat_id=query.message.chat_id,
-            message_id=query.message.message_id,
-        )
-
-
-async def greet_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    result = update.chat_member
-    if not result:
-        return
-
-    old_status = result.old_chat_member.status
-    new_status = result.new_chat_member.status
-    user = result.new_chat_member.user
-
-    was_outside = old_status in (
-        ChatMemberStatus.LEFT,
-        ChatMemberStatus.BANNED,
-        ChatMemberStatus.RESTRICTED,
+    mentioned_new_user = bool(
+        msg.entities
+        and any(ent.user and ent.user.id == clicker_id for ent in msg.entities)
     )
-    is_now_member = new_status == ChatMemberStatus.MEMBER
 
-    if was_outside and is_now_member:
-        await send_welcome_to_user(chat_id=result.chat.id, user=user, context=context)
-
-
-async def greet_new_chat_members_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    if not msg or not msg.new_chat_members:
+    if not (is_admin or mentioned_new_user):
+        await query.answer("ይህን በተን አዲሱ አባል ወይም አስተዳዳሪ ብቻ ማጥፋት ይችላል።", show_alert=False)
         return
 
-    for member in msg.new_chat_members:
-        await send_welcome_to_user(chat_id=msg.chat.id, user=member, context=context)
+    try:
+        await context.bot.delete_message(chat_id=msg.chat_id, message_id=msg.message_id)
+        await query.answer("ተጠፍቷል")
+    except TelegramError as exc:
+        logger.warning("መልእክቱን በበተን ማጥፋት አልተቻለም: %s", exc)
+        await query.answer("ማጥፋት አልተቻለም (የቦቱን Admin ፍቃድ ያረጋግጡ)።", show_alert=True)
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        await update.message.reply_text("ቦቱ በንቃት እየሰራ ነው።")
 
 
 def main():
-    Thread(target=run_dummy_server, daemon=True).start()
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable አልተቀመጠም።")
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(ChatMemberHandler(greet_chat_member_update, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, greet_new_chat_members_message))
-    app.add_handler(CallbackQueryHandler(handle_dismiss_button, pattern=r"^dismiss_welcome:\d+$"))
+    start_health_server()
+    logger.info("ቦቱ በ Render ላይ መስራት ጀምሯል...")
 
-    print("ቦቱ በ Render ላይ መስራት ጀምሯል...")
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(ChatMemberHandler(greet_new_member, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(handle_dismiss_callback, pattern=f"^{DISMISS_CALLBACK_DATA}$"))
+
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
